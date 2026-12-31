@@ -4,8 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION=$(tr -d '[:space:]' < VERSION)
 [[ $VERSION =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "VERSION must look like 1.0.0"; exit 1; }
-OUT=${OUT:-build}; ID=paper-cabinet.mac; FLAGS=(); ARCHS=(arm64 x86_64); EXTRA=""
-if [[ -n ${TEST:-} ]]; then ID=$ID.test; FLAGS=(-D LOCALTEST); ARCHS=("$(uname -m)"); EXTRA="<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>"; fi
+OUT=${OUT:-build}; ID=paper-cabinet.mac; FLAGS=(); ARCHS=(arm64 x86_64)
+if [[ -n ${TEST:-} ]]; then ID=$ID.test; FLAGS=(-D LOCALTEST); ARCHS=("$(uname -m)"); fi
 APP="$OUT/Paper cabinet.app"; C="$APP/Contents"
 rm -rf "$APP" "$OUT/Paper-cabinet.zip"; mkdir -p "$C/MacOS" "$C/Resources/app" "$OUT/parts"
 JOBS=(); PARTS=()
@@ -39,7 +39,7 @@ cat > "$C/Info.plist" <<PLIST
 <key>NSDownloadsFolderUsageDescription</key><string>$WHY</string>
 <key>NSRemovableVolumesUsageDescription</key><string>$WHY</string>
 <key>NSNetworkVolumesUsageDescription</key><string>$WHY</string>
-$EXTRA
+<key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
 plutil -lint -s "$C/Info.plist"

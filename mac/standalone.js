@@ -8,7 +8,7 @@ const fs={
 for(const k of ['exists','realpath','mkdir','readdir','stat','rename','copyFile','rm'])fs[k]=(...a)=>call(k,...a.slice(0,2));
 const desktop={fs,install:{state:async()=>'installed'},permissions:{state:async()=>localStorage.getItem('pc.root')?'granted':'prompt',manage:()=>call('privacy')},app:{dock:{setIcon:async()=>{}}},
   shell:{openPath:p=>call('openPath',p),showItemInFolder:p=>call('showItem',p),trashItem:p=>call('trash',p)},
-  chooseFolder:m=>call('chooseFolder',m),crossref:d=>call('crossref',d),toText:p=>call('toText',p)};
+  chooseFolder:m=>call('chooseFolder',m),crossref:d=>call('crossref',d),toText:p=>call('toText',p),aiSettings:()=>call('aiSettings')};
 const heard={};window.cabinetSaid=(id,t)=>heard[id]?.(t);
 const b64=async b=>enc(new Uint8Array(await b.arrayBuffer()));
 async function sample(input,o={}){
@@ -18,9 +18,9 @@ async function sample(input,o={}){
   if(M.length>1&&typeof M[0].content==='string')M[0].content=[{type:'text',text:M[0].content,cache_control:{type:'ephemeral'}}];
   const stop=()=>call('stop',id);if(o.signal?.aborted)throw {code:'cancelled',message:'Stopped.'};
   heard[id]=t=>{if(!o.signal?.aborted)o.onText?.({text:t})};o.signal?.addEventListener('abort',stop);
-  try{const r=await call('ask',id,M);if(r.error)throw r.error;return r.ok}finally{delete heard[id];o.signal?.removeEventListener('abort',stop)}
+  try{const r=await call('ask',id,M,{quick:!!o.quick,json:!!o.json});if(r.error)throw r.error;return r.ok}finally{delete heard[id];o.signal?.removeEventListener('abort',stop)}
 }
-sample.limits=async()=>({images:{maxCount:6}});
+sample.limits=async()=>({images:{maxCount:await call('pictures')}});sample.hints=true;
 window.claude={use:async n=>n==='desktop'?desktop:n==='sample'?sample:null};
 Object.defineProperty(navigator,'clipboard',{value:{writeText:t=>call('copy',t)}});
 // the notice about a new version

@@ -194,14 +194,14 @@ enum Claude {
     static func problem(_ status: Int, _ body: [String: Any]) -> Problem {
         let e = body["error"] as? [String: Any], type = e?["type"] as? String ?? "", said = e?["message"] as? String ?? ""
         if said.lowercased().contains("credit balance") || status == 402 || type == "billing_error" { return Problem(code: "no_credit", message: "Your Claude API account has no credit left. Add some at platform.claude.com, under Billing.") }
-        if status == 401 || type == "authentication_error" { return Problem(code: "bad_key", message: "Claude did not accept the key. Check it in the menu Paper cabinet, Claude Settings.") }
+        if status == 401 || type == "authentication_error" { return Problem(code: "bad_key", message: "Claude did not accept the key. Check it in the menu Paper cabinet, AI Settings.") }
         if status == 429 || type == "rate_limit_error" { return Problem(code: "busy", message: "Your Claude API limit is reached for now. Wait a little, then try again.") }
         if status >= 500 || type == "overloaded_error" || type == "api_error" { return Problem(code: "busy", message: "Claude is busy right now. Try again in a moment.") }
         return Problem(code: "upstream_error", message: said.isEmpty ? "Claude did not answer." : "Claude could not answer: \(said)")
     }
 
     static func ask(_ messages: Any, said: @escaping @MainActor (String) -> Void) async throws -> [String: Any] {
-        guard let key else { throw Problem(code: "no_key", message: "Add your Claude API key first: menu Paper cabinet, Claude Settings.") }
+        guard let key else { throw Problem(code: "no_key", message: "Choose Ollama (free) or add your Claude API key first: menu Paper cabinet, AI Settings.") }
         var body: [String: Any] = ["model": model, "max_tokens": 64000, "stream": true, "messages": messages, "thinking": ["type": "adaptive"], "output_config": ["effort": "medium"]]
         var r = URLRequest(url: claudeURL, timeoutInterval: 300)
         r.httpMethod = "POST"
@@ -242,6 +242,190 @@ enum Claude {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Problem(code: "empty_completion", message: "Claude gave no answer. Try again.") }
         await said(text)
         return ["text": text, "truncated": stop == "max_tokens" || stop == "model_context_window_exceeded"]
+    }
+}
+
+// MARK: - Ollama
+
+/// Models that run on this Mac, through the Ollama app. Nothing here can reach another computer; Ollama itself can, for models it marks as online.
+enum Ollama {
+    #if LOCALTEST
+    static let base = URL(string: env["CABINET_OLLAMA"] ?? "http://127.0.0.1:1/")!
+    #else
+    static let base = URL(string: "http://127.0.0.1:11434/")!
+    #endif
+    static var chosen: Bool { store.string(forKey: "ai") == "ollama" }
+    static var model: String { store.string(forKey: "ollamaModel") ?? "" }
+    static let off = Claude.Problem(code: "ai_off", message: "Ollama is not running. Open the Ollama app, then try again.")
+
+    struct Model { let name: String, online: Bool }
+
+    static func call(_ path: String, _ body: [String: Any]? = nil, wait: TimeInterval = 8) throws -> URLRequest {
+        var r = URLRequest(url: base.appendingPathComponent(path), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: wait)
+        if let body {
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        return r
+    }
+    static func object(_ r: URLRequest) async throws -> [String: Any] {
+        let got: (Data, URLResponse)
+        do { got = try await URLSession.shared.data(for: r) } catch let e as URLError where e.code != .cancelled { throw off }
+        let j = (try? JSONSerialization.jsonObject(with: got.0)) as? [String: Any] ?? [:]
+        let status = (got.1 as? HTTPURLResponse)?.statusCode ?? 0
+        guard status == 200 else { throw problem(status, j) }
+        return j
+    }
+    static func online(_ m: [String: Any], _ name: String) -> Bool {
+        !((m["remote_host"] as? String ?? "") + (m["remote_model"] as? String ?? "")).isEmpty || name.hasSuffix(":cloud") || name.hasSuffix("-cloud")
+    }
+    static func models() async throws -> [Model] {
+        (try await object(call("api/tags"))["models"] as? [[String: Any]] ?? []).compactMap {
+            guard let n = $0["name"] as? String, !n.lowercased().contains("embed") else { return nil }
+            return Model(name: n, online: online($0, n))
+        }
+    }
+    static func abilities() async throws -> [String] { try await object(call("api/show", ["model": model]))["capabilities"] as? [String] ?? [] }
+
+    static func problem(_ status: Int, _ j: [String: Any]) -> Claude.Problem {
+        let said = j["error"] as? String ?? "", low = said.lowercased()
+        if low.contains("context") && (low.contains("exceed") || low.contains("length")) { return .init(code: "too_long", message: "This part is too long for the chosen Ollama model. Ask about one sentence instead.") }
+        if low.contains("memory") { return .init(code: "no_memory", message: "This Mac does not have enough free memory for “\(model)”. Close other apps, or choose a smaller model in AI Settings.") }
+        if status == 404 || low.contains("not found") { return .init(code: "no_model", message: "Ollama does not have “\(model)” any more. Choose a model in the menu Paper cabinet, AI Settings.") }
+        if status == 401 || status == 403 { return .init(code: "no_access", message: "“\(model)” runs online and Ollama did not allow it. Sign in to the Ollama app, or choose a model that runs on this Mac.") }
+        if status == 429 || status == 503 { return .init(code: "busy", message: "Ollama is busy right now. Try again in a moment.") }
+        return .init(code: "upstream_error", message: said.isEmpty ? "Ollama did not answer." : "Ollama could not answer: \(said)")
+    }
+
+    /// The room this question needs. Ollama's own default is often 4096 tokens, and it would drop what does not fit without saying so.
+    static func room(_ chars: String, pictures: Int, answer: Int) -> Int {
+        let ascii = chars.utf8.filter { $0 < 128 }.count, other = chars.unicodeScalars.filter { !$0.isASCII }.count
+        let need = ascii / 3 + other * 3 / 2 + pictures * 1500 + answer + 256
+        return [8192, 16384, 32768].first { $0 >= need } ?? 65536
+    }
+    static func visible(_ t: String) -> String {  // some models write their thinking into the answer
+        guard t.drop(while: \.isWhitespace).hasPrefix("<think>") else { return t }
+        guard let end = t.range(of: "</think>") else { return "" }
+        return String(t[end.upperBound...].drop(while: \.isWhitespace))
+    }
+
+    static func ask(_ messages: [[String: Any]], quick: Bool, json: Bool, said: @escaping @MainActor (String) -> Void) async throws -> [String: Any] {
+        guard !model.isEmpty else { throw Claude.Problem(code: "no_model", message: "Choose an Ollama model first: menu Paper cabinet, AI Settings.") }
+        var all = "", pictures = 0
+        let sent: [[String: Any]] = messages.map { m in
+            var text = m["content"] as? String ?? "", images: [String] = []
+            for b in m["content"] as? [[String: Any]] ?? [] {
+                if let t = b["text"] as? String { text += t }
+                if let s = b["source"] as? [String: Any], let d = s["data"] as? String { images.append(d) }
+            }
+            all += text; pictures += images.count
+            var out: [String: Any] = ["role": m["role"] as? String ?? "user", "content": text]
+            if !images.isEmpty { out["images"] = images }
+            return out
+        }
+        let can = try await abilities()
+        if pictures > 0, !can.contains("vision") { throw Claude.Problem(code: "no_pictures", message: "“\(model)” cannot read pictures. Choose an Ollama model with vision in AI Settings.") }
+        let answer = !quick && can.contains("thinking") ? 8192 : 4096  // thinking counts towards this
+        var body: [String: Any] = ["model": model, "messages": sent, "stream": true, "truncate": false, "options": ["num_ctx": room(all, pictures: pictures, answer: answer), "num_predict": answer]]
+        if json { body["format"] = "json" }
+        if quick, can.contains("thinking") { body["think"] = false }
+        let bytes: URLSession.AsyncBytes, reply: URLResponse
+        // the first answer can take minutes while a model is loaded
+        do { (bytes, reply) = try await URLSession.shared.bytes(for: call("api/chat", body, wait: 900)) } catch let e as URLError where e.code != .cancelled { throw off }
+        let status = (reply as? HTTPURLResponse)?.statusCode ?? 0
+        var text = "", stop = "", ended = false, shown = Date.distantPast
+        do {
+            for try await line in bytes.lines {
+                guard let e = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+                if status != 200 || e["error"] != nil { throw problem(status, e) }
+                text += (e["message"] as? [String: Any])?["content"] as? String ?? ""
+                if Date().timeIntervalSince(shown) > 0.08 { shown = Date(); await said(visible(text)) }
+                if e["done"] as? Bool == true { ended = true; stop = e["done_reason"] as? String ?? "" }
+            }
+        } catch { await said(visible(text)); throw error }
+        try Task.checkCancellation()
+        guard status == 200 else { throw problem(status, [:]) }
+        text = visible(text)
+        await said(text)
+        guard ended else { throw Claude.Problem(code: "upstream_error", message: "Ollama stopped before it finished. Try again.") }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw Claude.Problem(code: "empty_completion", message: stop == "length" ? "The model ran out of room while thinking. Try again, or choose another model." : "Ollama gave no answer. Try again.") }
+        return ["text": text, "truncated": stop == "length"]
+    }
+}
+
+// MARK: - The settings window for both
+
+@MainActor
+final class AISettings: NSObject {
+    let who = NSPopUpButton(), key = NSSecureTextField(), claudeModel = NSPopUpButton(), keyButton = NSButton(), localModel = NSPopUpButton(), again = NSButton(), get = NSButton()
+    let note = NSTextField(wrappingLabelWithString: ""), alert = NSAlert(), view = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 216))
+    var found: [Ollama.Model] = [], trouble: String?
+
+    func run() -> Bool {
+        alert.messageText = "AI settings"
+        alert.informativeText = "Questions, sorting and text repair need an AI. Everything else works without one."
+        func put(_ v: NSView, _ y: CGFloat, _ h: CGFloat, x: CGFloat = 0, w: CGFloat = 380) { v.frame = NSRect(x: x, y: y, width: w, height: h); view.addSubview(v) }
+        put(who, 188, 26); who.addItems(withTitles: ["Claude: best answers, paid", "Ollama: free, runs on this Mac"])
+        who.selectItem(at: Ollama.chosen ? 1 : 0); who.target = self; who.action = #selector(changed); who.setAccessibilityLabel("Which AI")
+        put(key, 154, 24); key.setAccessibilityLabel("Claude API key")
+        put(claudeModel, 122, 26); claudeModel.addItems(withTitles: Claude.models.map { $0.1 }); claudeModel.setAccessibilityLabel("Claude model")
+        claudeModel.selectItem(at: Claude.models.firstIndex { $0.0 == Claude.model } ?? 0)
+        put(keyButton, 88, 28, w: 150)
+        put(localModel, 152, 26); localModel.target = self; localModel.action = #selector(changed); localModel.setAccessibilityLabel("Ollama model")
+        put(again, 118, 28, w: 120); again.title = "Look again"; put(get, 118, 28, x: 126, w: 150); get.title = "Get Ollama"
+        for b in [keyButton, again, get] { b.bezelStyle = .rounded; b.target = self }
+        keyButton.action = #selector(keyPressed); again.action = #selector(look); get.action = #selector(getOllama)
+        put(note, 0, 82); note.font = .systemFont(ofSize: 12); note.textColor = .secondaryLabelColor
+        alert.accessoryView = view
+        alert.addButton(withTitle: "Save"); alert.addButton(withTitle: "Cancel")
+        draw(); look()
+        guard alert.runModal() == .alertFirstButtonReturn else { return Ollama.chosen || Claude.key != nil }
+        if who.indexOfSelectedItem == 1 {
+            guard found.indices.contains(localModel.indexOfSelectedItem) else { return Ollama.chosen || Claude.key != nil }
+            store.set("ollama", forKey: "ai"); store.set(found[localModel.indexOfSelectedItem].name, forKey: "ollamaModel")
+        } else {
+            store.set("claude", forKey: "ai"); store.set(Claude.models[max(0, claudeModel.indexOfSelectedItem)].0, forKey: "model")
+            let k = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !k.isEmpty { do { try Claude.keep(k) } catch { delegate.tell("The key was not saved", error.localizedDescription) } }
+        }
+        return Ollama.chosen || Claude.key != nil
+    }
+    func draw() {
+        let local = who.indexOfSelectedItem == 1, has = !local && Claude.key != nil
+        for v in [key, claudeModel, keyButton] as [NSView] { v.isHidden = local }
+        for v in [localModel, again, get] as [NSView] { v.isHidden = !local }
+        key.placeholderString = has ? "A key is saved. Paste another to replace it." : "Paste your API key"
+        keyButton.title = has ? "Remove saved key" : "Get a key"
+        localModel.isEnabled = !found.isEmpty
+        alert.buttons.first?.isEnabled = !local || !found.isEmpty
+        if !local {
+            note.stringValue = "You pay Anthropic for what you use, separately from any Claude subscription. Text from the paper is sent to Claude when you use it. The key is kept in this Mac’s keychain. Never share it."
+        } else if let trouble {
+            note.stringValue = trouble
+        } else if found.indices.contains(localModel.indexOfSelectedItem), found[localModel.indexOfSelectedItem].online {
+            note.stringValue = "This model runs on Ollama’s servers, not on this Mac: text from your papers is sent there, and limits or costs may apply."
+        } else {
+            note.stringValue = "Free, and text from your papers stays on this Mac. Answers are usually weaker and slower than Claude’s, above all for formulas, long sections and Korean. Check them against the paper."
+        }
+    }
+    @objc func changed() { draw() }
+    @objc func getOllama() { NSWorkspace.shared.open(URL(string: "https://ollama.com/download")!) }
+    @objc func keyPressed() {
+        if Claude.key != nil { try? Claude.keep(nil); draw() } else { NSWorkspace.shared.open(URL(string: "https://platform.claude.com/settings/keys")!) }
+    }
+    @objc func look() {
+        Task {
+            let before = found.indices.contains(localModel.indexOfSelectedItem) ? found[localModel.indexOfSelectedItem].name : Ollama.model
+            do {
+                found = try await Ollama.models()
+                trouble = found.isEmpty ? "Ollama is running but has no models yet. Download one in the Ollama app, then click Look again." : nil
+            } catch { found = []; trouble = "Ollama is not running. If you have it, open it and click Look again. If not, click Get Ollama, install it, and download a model there. 16 GB of memory or more works best." }
+            localModel.removeAllItems()
+            for m in found { localModel.menu?.addItem(NSMenuItem(title: m.name + (m.online ? " (online)" : ""), action: nil, keyEquivalent: "")) }
+            if let i = found.firstIndex(where: { $0.name == before }) { localModel.selectItem(at: i) }
+            draw()
+        }
     }
 }
 
@@ -335,6 +519,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         c.setURLSchemeHandler(Pages(), forURLScheme: "cabinet")
         c.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "cabinet")
         web = WKWebView(frame: .zero, configuration: c)
+        nameAI()
         web.navigationDelegate = self; web.uiDelegate = self
         // macOS nearly stops a page whose window is covered by another. Papers should go on being added there.
         if web.responds(to: Selector(("_setWindowOcclusionDetectionEnabled:"))) { web.setValue(false, forKey: "windowOcclusionDetectionEnabled") }
@@ -378,7 +563,9 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
             Task { do { reply(try await self.crossref(a.first as? String ?? ""), nil) } catch { reply(nil, error.localizedDescription) } }
         case "ask": ask(a, reply)
         case "stop": asks[a.first as? String ?? ""]?.cancel(); reply(nil, nil)
-        case "claudeSettings": reply(settings(), nil)
+        case "aiSettings": reply(settings(), nil)
+        case "pictures":  // how many pictures may go with a question
+            Task { reply(Ollama.chosen ? ((try? await Ollama.abilities())?.contains("vision") == true ? 2 : 0) : 6, nil) }
         case "privacy":
             NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!)
             reply(nil, nil)
@@ -394,11 +581,18 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
             reply(nil, nil)
         case "shot":
             web.takeSnapshot(with: nil) { im, _ in self.png(im, a[0] as! String); reply(nil, nil) }
-        case "settingsShot":
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+        case "settingsShot":  // [name, which AI, which model, save]
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                func find<T: NSView>(_ v: NSView, _ t: T.Type) -> [T] { (v as? T).map { [$0] } ?? v.subviews.flatMap { find($0, t) } }
+                let pops = find(NSApp.modalWindow!.contentView!, NSPopUpButton.self)
+                func pick(_ p: NSPopUpButton, _ i: Int) { p.selectItem(at: i); p.sendAction(p.action, to: p.target) }
+                if a.count > 1 { pick(pops[0], a[1] as! Int) }
+                if a.count > 2, pops[2].numberOfItems > a[2] as! Int { pick(pops[2], a[2] as! Int) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
                 let v = NSApp.modalWindow!.contentView!, r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
                 v.cacheDisplay(in: v.bounds, to: r); let im = NSImage(size: v.bounds.size); im.addRepresentation(r); self.png(im, a[0] as! String)
-                NSApp.abortModal()
+                NSApp.stopModal(withCode: a.count > 3 && a[3] as? Bool == true ? .alertFirstButtonReturn : .abort)
             }
             reply(settings(), nil)
         #endif
@@ -418,20 +612,22 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         return String(decoding: d, as: UTF8.self)
     }
     func ask(_ a: [Any], _ reply: @escaping (Any?, String?) -> Void) {
-        guard a.count == 2, let id = a[0] as? String, let messages = a[1] as? [[String: Any]] else { return reply(nil, "EINVAL: question") }
-        if Claude.key == nil, !askedForKey { askedForKey = true; _ = settings() }
+        guard a.count >= 2, let id = a[0] as? String, let messages = a[1] as? [[String: Any]] else { return reply(nil, "EINVAL: question") }
+        let hint = a.count > 2 ? a[2] as? [String: Any] ?? [:] : [:]
+        if !Ollama.chosen, Claude.key == nil, !askedForKey { askedForKey = true; _ = settings() }
         asks[id] = Task {
             var last = ""
             do {
-                let r = try await Claude.ask(messages) { text in
+                let said: @MainActor (String) -> Void = { text in
                     last = text
                     self.web.callAsyncJavaScript("window.cabinetSaid?.(id, text)", arguments: ["id": id, "text": text], in: nil, in: .page)
                 }
+                let r = Ollama.chosen ? try await Ollama.ask(messages, quick: hint["quick"] as? Bool == true, json: hint["json"] as? Bool == true, said: said) : try await Claude.ask(messages, said: said)
                 reply(["ok": r], nil)
             } catch {
                 let p = error as? Claude.Problem
                 let stopped = error is CancellationError || (error as? URLError)?.code == .cancelled
-                var e = ["code": stopped ? "cancelled" : p?.code ?? "upstream_error", "message": stopped ? "Stopped." : p?.message ?? "Claude could not be reached. Check your internet connection."]
+                var e = ["code": stopped ? "cancelled" : p?.code ?? "upstream_error", "message": stopped ? "Stopped." : p?.message ?? (Ollama.chosen ? "Ollama stopped answering. Try again." : "Claude could not be reached. Check your internet connection.")]
                 if !last.isEmpty, p?.code != "refused" { e["text"] = last }
                 reply(["error": e], nil)
             }
@@ -439,29 +635,19 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         }
     }
 
-    // MARK: Claude settings
+    // MARK: AI settings
     @objc func openSettings() { _ = settings() }
     func settings() -> Bool {
-        let has = Claude.key != nil, al = NSAlert()
-        al.messageText = "Claude settings"
-        al.informativeText = "Questions, sorting and text repair use Claude with your own API key. You pay Anthropic for what you use, separately from any Claude subscription. When you use them, text from the paper is sent to Claude. Everything else works without a key.\n\nThe key is kept in this Mac’s keychain. Never share it."
-        let key = NSSecureTextField(frame: NSRect(x: 0, y: 34, width: 330, height: 24)), pick = NSPopUpButton(frame: NSRect(x: -2, y: 0, width: 334, height: 26))
-        key.placeholderString = has ? "A key is saved. Paste another to replace it." : "Paste your API key"
-        key.setAccessibilityLabel("Claude API key"); pick.setAccessibilityLabel("Claude model")
-        pick.addItems(withTitles: Claude.models.map { $0.1 }); pick.selectItem(at: Claude.models.firstIndex { $0.0 == Claude.model } ?? 0)
-        let v = NSView(frame: NSRect(x: 0, y: 0, width: 330, height: 60)); v.addSubview(key); v.addSubview(pick)
-        al.accessoryView = v; al.window.initialFirstResponder = key
-        al.addButton(withTitle: "Save"); al.addButton(withTitle: "Cancel"); al.addButton(withTitle: has ? "Remove key" : "Get a key")
-        switch al.runModal() {
-        case .alertFirstButtonReturn:
-            store.set(Claude.models[max(0, pick.indexOfSelectedItem)].0, forKey: "model")
-            let k = key.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !k.isEmpty { do { try Claude.keep(k) } catch { tell("The key was not saved", error.localizedDescription) } }
-        case .alertThirdButtonReturn:
-            if has { try? Claude.keep(nil) } else { NSWorkspace.shared.open(URL(string: "https://platform.claude.com/settings/keys")!) }
-        default: break
-        }
-        return Claude.key != nil
+        let ok = AISettings().run()
+        nameAI()
+        return ok
+    }
+    /// The pages say "Ask Claude" or "Ask Ollama".
+    func nameAI() {
+        let js = "window.cabinetAI = \"\(Ollama.chosen ? "Ollama" : "Claude")\"; window.cabinet?.redraw()"
+        web.configuration.userContentController.removeAllUserScripts()
+        web.configuration.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        web.evaluateJavaScript(js)
     }
 
     // MARK: updates
@@ -522,7 +708,7 @@ final class App: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDele
         let bar = NSMenu()
         func menu(_ t: String, _ items: [NSMenuItem]) { let i = NSMenuItem(), m = NSMenu(title: t); items.forEach(m.addItem); i.submenu = m; bar.addItem(i) }
         func item(_ t: String, _ s: Selector?, _ k: String = "", _ to: AnyObject? = nil, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem { let i = NSMenuItem(title: t, action: s, keyEquivalent: k); i.target = to; i.keyEquivalentModifierMask = mods; return i }
-        menu("Paper cabinet", [item("About Paper cabinet", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), item("Check for Updates…", #selector(checkNow), "", self), .separator(), item("Claude Settings…", #selector(openSettings), ",", self), .separator(), item("Hide Paper cabinet", #selector(NSApplication.hide(_:)), "h"), item("Quit Paper cabinet", #selector(NSApplication.terminate(_:)), "q")])
+        menu("Paper cabinet", [item("About Paper cabinet", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), item("Check for Updates…", #selector(checkNow), "", self), .separator(), item("AI Settings…", #selector(openSettings), ",", self), .separator(), item("Hide Paper cabinet", #selector(NSApplication.hide(_:)), "h"), item("Quit Paper cabinet", #selector(NSApplication.terminate(_:)), "q")])
         menu("Edit", [item("Undo", Selector(("undo:")), "z"), item("Redo", Selector(("redo:")), "z", nil, [.command, .shift]), .separator(), item("Cut", #selector(NSText.cut(_:)), "x"), item("Copy", #selector(NSText.copy(_:)), "c"), item("Paste", #selector(NSText.paste(_:)), "v"), item("Select All", #selector(NSText.selectAll(_:)), "a")])
         menu("View", [item("Bigger Text", #selector(bigger), "+", self), item("Smaller Text", #selector(smaller), "-", self), item("Actual Size", #selector(actual), "0", self)])
         menu("Window", [item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"), item("Close", #selector(NSWindow.performClose(_:)), "w")])
