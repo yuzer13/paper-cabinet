@@ -1,0 +1,16 @@
+# Only the app's code belongs here, never papers or notes
+*.pdf
+*.doc
+*.docx
+*.rtf
+*.odt
+*.hwp
+*.hwpx
+*.txt
+_Paper cabinet data/
+Obsidian notes/
+Paper cabinet/
+
+.DS_Store
+.claude/
+build/

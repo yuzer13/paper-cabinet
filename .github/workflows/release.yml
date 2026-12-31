@@ -1,0 +1,32 @@
+# Whenever the number in VERSION is new, this builds the Mac app and releases it. Copies people already have then offer the update.
+name: Release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: macos-26
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Is this a new version?
+        id: v
+        run: |
+          V=$(tr -d '[:space:]' < VERSION)
+          [[ $V =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "::error::VERSION must look like 1.0.1"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          if gh release view "v$V" >/dev/null 2>&1; then echo "Version $V is already released."; else echo "new=yes" >> "$GITHUB_OUTPUT"; fi
+      - name: Build the app
+        if: steps.v.outputs.new == 'yes'
+        run: mac/build.sh
+      - name: Release it
+        if: steps.v.outputs.new == 'yes'
+        env:
+          V: ${{ steps.v.outputs.version }}
+        run: |
+          git log -1 --pretty=%B | grep -v '^Co-Authored-By:' > notes.txt || echo "Version $V" > notes.txt
+          gh release create "v$V" build/Paper-cabinet.zip --target "$GITHUB_SHA" --title "Paper cabinet $V" --notes-file notes.txt --latest
